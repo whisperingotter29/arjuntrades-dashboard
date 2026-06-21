@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARJUNTRADES — Dashboard</title>
+  <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #0a0a0f;
+      --surface: rgba(255,255,255,0.03);
+      --border: rgba(255,255,255,0.06);
+      --border-hover: rgba(255,255,255,0.12);
+      --text: #e8e8e8;
+      --text-dim: #6b7280;
+      --text-muted: #4b5563;
+      --text-dead: #374151;
+      --green: #00ffa3;
+      --red: #ff3b5c;
+      --blue: #3b82f6;
+      --yellow: #fbbf24;
+      --mono: 'JetBrains Mono', monospace;
+      --sans: 'Outfit', sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 3px; }
+
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+    @keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
+    @keyframes slideIn { from{opacity:0;transform:translateX(-12px)} to{opacity:1;transform:translateX(0)} }
+
+    /* Ambient glows */
+    .glow-green {
+      position: fixed; top: -200px; right: -200px; width: 600px; height: 600px;
+      background: radial-gradient(circle, rgba(0,255,163,0.04) 0%, transparent 70%);
+      pointer-events: none; z-index: 0;
+    }
+    .glow-blue {
+      position: fixed; bottom: -300px; left: -100px; width: 500px; height: 500px;
+      background: radial-gradient(circle, rgba(59,130,246,0.03) 0%, transparent 70%);
+      pointer-events: none; z-index: 0;
+    }
+
+    /* Header */
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 0 28px;
+      position: sticky; top: 0; z-index: 50;
+      background: rgba(10,10,15,0.85);
+      backdrop-filter: blur(20px);
+      -webkit-backdrop-filter: blur(20px);
+    }
+    .header-bar {
+      display: flex; align-items: center; justify-content: space-between; height: 56px;
+    }
+    .logo {
+      display: flex; align-items: center; gap: 10px;
+    }
+    .logo-dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: var(--green); box-shadow: 0 0 8px var(--green);
+      animation: pulse 2s infinite;
+    }
+    .logo-text {
+      font-size: 16px; font-weight: 600; letter-spacing: 2px;
+      text-transform: uppercase; font-family: var(--mono);
+    }
+    .logo-text span { color: var(--green); }
+    .header-status {
+      display: flex; align-items: center; gap: 16px;
+      font-size: 12px; color: var(--text-dim); font-family: var(--mono);
+    }
+    .header-status .connected { color: var(--green); }
+
+    /* Ticker tape container */
+    .ticker-container { width: 100%; height: 46px; overflow: hidden; }
+
+    /* Main */
+    main {
+      padding: 24px 28px;
+      max-width: 1400px; margin: 0 auto;
+      position: relative; z-index: 1;
+    }
+
+    /* Stat cards */
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px; margin-bottom: 24px;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+      display: flex; flex-direction: column; gap: 4px;
+      backdrop-filter: blur(8px);
+      transition: border-color 0.2s, transform 0.15s;
+      cursor: default;
+      animation: fadeIn 0.5s ease both;
+    }
+    .stat-card:nth-child(1) { animation-delay: 0.05s; }
+    .stat-card:nth-child(2) { animation-delay: 0.1s; }
+    .stat-card:nth-child(3) { animation-delay: 0.15s; }
+    .stat-card:nth-child(4) { animation-delay: 0.2s; }
+    .stat-card:nth-child(5) { animation-delay: 0.25s; }
+    .stat-card:nth-child(6) { animation-delay: 0.3s; }
+    .stat-card:hover {
+      border-color: var(--border-hover);
+      transform: translateY(-1px);
+    }
+    .stat-card[data-accent="green"]:hover { border-color: var(--green); }
+    .stat-card[data-accent="blue"]:hover { border-color: var(--blue); }
+    .stat-card[data-accent="red"]:hover { border-color: var(--red); }
+    .stat-label {
+      font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase;
+      color: var(--text-dim); font-family: var(--mono);
+    }
+    .stat-value {
+      font-size: 22px; font-weight: 700; color: var(--text);
+      font-family: var(--mono);
+    }
+    .stat-sub { font-size: 12px; color: var(--text-dim); font-family: var(--mono); }
+    .pnl-pos { color: var(--green); }
+    .pnl-neg { color: var(--red); }
+
+    /* Chart section */
+    .chart-section { margin-bottom: 24px; animation: fadeIn 0.6s ease 0.2s both; }
+    .chart-header {
+      display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap;
+    }
+    .chart-label {
+      font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase;
+      color: var(--text-dim); font-family: var(--mono);
+    }
+    .chart-buttons { display: flex; gap: 4px; margin-left: 8px; flex-wrap: wrap; }
+    .chart-btn {
+      padding: 4px 12px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--surface);
+      color: var(--text-dim); font-size: 12px; font-family: var(--mono);
+      font-weight: 600; cursor: pointer; transition: all 0.15s;
+    }
+    .chart-btn:hover { border-color: var(--border-hover); color: var(--text); }
+    .chart-btn.active {
+      border-color: var(--green); background: rgba(0,255,163,0.08); color: var(--green);
+    }
+    .chart-embed {
+      height: 460px; border-radius: 10px; overflow: hidden;
+      border: 1px solid var(--border);
+    }
+
+    /* Tabs */
+    .tab-bar { display: flex; gap: 4px; margin-bottom: 16px; }
+    .tab-btn {
+      padding: 8px 20px; border-radius: 8px; border: none;
+      background: transparent; color: var(--text-dim);
+      font-size: 13px; font-weight: 600; font-family: var(--mono);
+      cursor: pointer; transition: all 0.15s; letter-spacing: 0.5px;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active { background: rgba(0,255,163,0.1); color: var(--green); }
+
+    /* Table */
+    .table-container {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 10px; overflow: hidden;
+      animation: fadeIn 0.5s ease 0.3s both;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; font-family: var(--mono); }
+    thead tr { border-bottom: 1px solid var(--border); }
+    th {
+      padding: 12px 16px; text-align: left; font-size: 10px;
+      letter-spacing: 1.5px; text-transform: uppercase;
+      color: var(--text-muted); font-weight: 600;
+    }
+    tbody tr {
+      border-bottom: 1px solid rgba(255,255,255,0.03);
+      cursor: pointer; transition: background 0.15s;
+    }
+    tbody tr:hover { background: rgba(255,255,255,0.03); }
+    td { padding: 12px 16px; }
+    .symbol-cell { font-weight: 700; color: var(--text); }
+    .name-cell { color: var(--text-dim); }
+    .side-buy { color: var(--green); font-weight: 600; }
+    .side-sell { color: var(--red); font-weight: 600; }
+    tfoot tr { border-top: 1px solid rgba(255,255,255,0.08); }
+    tfoot td {
+      padding: 12px 16px; font-size: 11px; letter-spacing: 1px;
+      color: var(--text-dim); text-transform: uppercase;
+    }
+    .status-badge {
+      padding: 2px 8px; border-radius: 4px;
+      font-size: 11px; font-weight: 600; display: inline-block;
+    }
+    .status-filled { background: rgba(0,255,163,0.1); color: var(--green); }
+    .status-pending { background: rgba(251,191,36,0.1); color: var(--yellow); }
+    .status-cancelled { background: rgba(255,59,92,0.1); color: var(--red); }
+
+    .hidden { display: none; }
+
+    /* Footer */
+    footer {
+      margin-top: 40px; padding-top: 20px;
+      border-top: 1px solid var(--border);
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      font-size: 11px; color: var(--text-dead); font-family: var(--mono);
+    }
+
+    /* Responsive */
+    @media (max-width: 768px) {
+      main { padding: 16px; }
+      header { padding: 0 16px; }
+      .stats-grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
+      .stat-value { font-size: 18px; }
+      .chart-embed { height: 340px; }
+      .header-status { display: none; }
+      table { font-size: 11px; }
+      th, td { padding: 8px 10px; }
+    }
+    @media (max-width: 480px) {
+      .stats-grid { grid-template-columns: 1fr 1fr; }
+      .chart-embed { height: 280px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="glow-green"></div>
+  <div class="glow-blue"></div>
+
+  <header>
+    <div class="header-bar">
+      <div class="logo">
+        <div class="logo-dot"></div>
+        <div class="logo-text">ARJUN<span>TRADES</span></div>
+      </div>
+      <div class="header-status">
+        <span>IBKR</span>
+        <span class="connected">● CONNECTED</span>
+      </div>
+    </div>
+    <div class="ticker-container" id="ticker-tape"></div>
+  </header>
+
+  <main>
+    <!-- Account Stats -->
+    <div class="stats-grid" id="stats-grid"></div>
+
+    <!-- Chart -->
+    <div class="chart-section">
+      <div class="chart-header">
+        <span class="chart-label">CHART</span>
+        <div class="chart-buttons" id="chart-buttons"></div>
+      </div>
+      <div class="chart-embed" id="chart-embed"></div>
+    </div>
+
+    <!-- Portfolio tabs -->
+    <div class="tab-bar">
+      <button class="tab-btn active" data-tab="positions" onclick="switchTab('positions')">Positions</button>
+      <button class="tab-btn" data-tab="trades" onclick="switchTab('trades')">Trade History</button>
+    </div>
+
+    <div class="table-container">
+      <div id="positions-table"></div>
+      <div id="trades-table" class="hidden"></div>
+    </div>
+
+    <footer>
+      <span>Data is simulated • Connect IBKR API for live data</span>
+      <span>Built with TradingView Widgets</span>
+    </footer>
+  </main>
+
+  <script>
+    /* ===== DATA ===== */
+    const POSITIONS = [
+      { symbol:"ES", name:"E-mini S&P 500", qty:2, avgPrice:5320.50, lastPrice:5347.25, pnl:2675.00, pnlPct:2.51 },
+      { symbol:"NQ", name:"E-mini NASDAQ 100", qty:1, avgPrice:18950.00, lastPrice:19105.75, pnl:3115.00, pnlPct:0.82 },
+      { symbol:"GC", name:"Gold Futures", qty:1, avgPrice:2385.40, lastPrice:2401.20, pnl:1580.00, pnlPct:0.66 },
+      { symbol:"CL", name:"Crude Oil Futures", qty:-1, avgPrice:78.45, lastPrice:77.12, pnl:1330.00, pnlPct:1.70 },
+      { symbol:"AAPL", name:"Apple Inc.", qty:50, avgPrice:189.32, lastPrice:195.87, pnl:327.50, pnlPct:3.46 },
+      { symbol:"NVDA", name:"NVIDIA Corp.", qty:25, avgPrice:875.60, lastPrice:912.44, pnl:921.00, pnlPct:4.21 },
+    ];
+
+    const TRADES = [
+      { time:"09:35:12", symbol:"ES", side:"BUY", qty:2, price:5320.50, status:"FILLED" },
+      { time:"09:42:08", symbol:"NQ", side:"BUY", qty:1, price:18950.00, status:"FILLED" },
+      { time:"10:15:33", symbol:"CL", side:"SELL", qty:1, price:78.45, status:"FILLED" },
+      { time:"10:30:01", symbol:"GC", side:"BUY", qty:1, price:2385.40, status:"FILLED" },
+      { time:"11:02:45", symbol:"ES", side:"SELL", qty:1, price:5341.00, status:"CANCELLED" },
+      { time:"13:15:22", symbol:"NQ", side:"SELL", qty:1, price:19120.00, status:"PENDING" },
+    ];
+
+    const CHARTS = [
+      { label:"ES", value:"CME_MINI:ES1!" },
+      { label:"NQ", value:"CME_MINI:NQ1!" },
+      { label:"GC", value:"COMEX:GC1!" },
+      { label:"CL", value:"NYMEX:CL1!" },
+      { label:"AAPL", value:"NASDAQ:AAPL" },
+      { label:"NVDA", value:"NASDAQ:NVDA" },
+    ];
+
+    const STATS = [
+      { label:"Net Liquidation", value:"$128,450.32", accent:"" },
+      { label:"Daily P&L", value:"+$9,948.50", sub:"+8.40%", accent:"green" },
+      { label:"Buying Power", value:"$384,210.00", accent:"" },
+      { label:"Win Rate", value:"68.4%", accent:"green" },
+      { label:"Sharpe Ratio", value:"2.14", accent:"blue" },
+      { label:"Max Drawdown", value:"-4.2%", accent:"red" },
+    ];
+
+    let activeChart = "CME_MINI:ES1!";
+
+    /* ===== HELPERS ===== */
+    function fmtCurrency(v) { return v.toLocaleString("en-US",{style:"currency",currency:"USD"}); }
+    function pnlHtml(v, showSign=true) {
+      const cls = v >= 0 ? "pnl-pos" : "pnl-neg";
+      const sign = v >= 0 ? "+" : "";
+      return `<span class="${cls}">${showSign?sign:""}${fmtCurrency(v)}</span>`;
+    }
+    function pctHtml(v) {
+      const cls = v >= 0 ? "pnl-pos" : "pnl-neg";
+      const sign = v >= 0 ? "+" : "";
+      return `<span class="${cls}">${sign}${v.toFixed(2)}%</span>`;
+    }
+
+    /* ===== TICKER TAPE ===== */
+    (function() {
+      const el = document.getElementById("ticker-tape");
+      const s = document.createElement("script");
+      s.src = "https://s3.tradingview.com/external-embedding/embed-widget-ticker-tape.js";
+      s.async = true;
+      s.textContent = JSON.stringify({
+        symbols:[
+          {proName:"CME_MINI:ES1!",title:"ES"},
+          {proName:"CME_MINI:NQ1!",title:"NQ"},
+          {proName:"COMEX:GC1!",title:"Gold"},
+          {proName:"NYMEX:CL1!",title:"Crude"},
+          {proName:"NASDAQ:AAPL",title:"AAPL"},
+          {proName:"NASDAQ:NVDA",title:"NVDA"},
+          {proName:"FOREXCOM:EURUSD",title:"EUR/USD"},
+          {proName:"BITSTAMP:BTCUSD",title:"BTC"}
+        ],
+        showSymbolLogo:true, isTransparent:true,
+        displayMode:"adaptive", colorTheme:"dark", locale:"en"
+      });
+      el.appendChild(s);
+    })();
+
+    /* ===== STATS ===== */
+    (function() {
+      const grid = document.getElementById("stats-grid");
+      STATS.forEach(s => {
+        const isGreen = s.value.startsWith("+");
+        const isRed = s.value.startsWith("-") && s.accent === "red";
+        let valClass = "";
+        if (s.accent === "green") valClass = "pnl-pos";
+        else if (s.accent === "red") valClass = "pnl-neg";
+        else if (s.accent === "blue") valClass = "";
+
+        let valStyle = "";
+        if (s.accent === "blue") valStyle = `color:var(--blue)`;
+
+        grid.innerHTML += `
+          <div class="stat-card" data-accent="${s.accent}">
+            <span class="stat-label">${s.label}</span>
+            <span class="stat-value ${valClass}" style="${valStyle}">${s.value}</span>
+            ${s.sub ? `<span class="stat-sub ${s.sub.startsWith('+')? 'pnl-pos':'pnl-neg'}">${s.sub}</span>` : ""}
+          </div>`;
+      });
+    })();
+
+    /* ===== CHART ===== */
+    function loadChart(symbol) {
+      activeChart = symbol;
+      const embed = document.getElementById("chart-embed");
+      embed.innerHTML = "";
+      const container = document.createElement("div");
+      container.className = "tradingview-widget-container";
+      container.style.cssText = "height:100%;width:100%";
+      const s = document.createElement("script");
+      s.src = "https://s3.tradingview.com/external-embedding/embed-widget-advanced-chart.js";
+      s.async = true;
+      s.textContent = JSON.stringify({
+        autosize:true, symbol:symbol, interval:"5",
+        timezone:"Asia/Singapore", theme:"dark", style:"1", locale:"en",
+        backgroundColor:"rgba(10,10,15,1)", gridColor:"rgba(255,255,255,0.03)",
+        hide_top_toolbar:false, hide_legend:false,
+        allow_symbol_change:true, save_image:false, calendar:false,
+        hide_volume:false, support_host:"https://www.tradingview.com"
+      });
+      container.appendChild(s);
+      embed.appendChild(container);
+
+      // Update active button
+      document.querySelectorAll(".chart-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.symbol === symbol);
+      });
+    }
+
+    (function() {
+      const btns = document.getElementById("chart-buttons");
+      CHARTS.forEach(c => {
+        btns.innerHTML += `<button class="chart-btn ${c.value===activeChart?'active':''}"
+          data-symbol="${c.value}" onclick="loadChart('${c.value}')">${c.label}</button>`;
+      });
+      loadChart(activeChart);
+    })();
+
+    /* ===== POSITIONS TABLE ===== */
+    function renderPositions() {
+      const totalPnl = POSITIONS.reduce((s,p) => s + p.pnl, 0);
+      let html = `<table>
+        <thead><tr>
+          <th>Symbol</th><th>Name</th><th>Qty</th><th>Avg Price</th><th>Last</th><th>P&L</th><th>P&L %</th>
+        </tr></thead><tbody>`;
+      POSITIONS.forEach(p => {
+        const chartMatch = CHARTS.find(c => c.label === p.symbol);
+        const onclick = chartMatch ? `onclick="loadChart('${chartMatch.value}')"` : "";
+        html += `<tr ${onclick}>
+          <td class="symbol-cell">${p.symbol}</td>
+          <td class="name-cell">${p.name}</td>
+          <td style="color:${p.qty<0?'var(--red)':'var(--text)'}">${p.qty}</td>
+          <td>${p.avgPrice.toLocaleString("en-US",{minimumFractionDigits:2})}</td>
+          <td>${p.lastPrice.toLocaleString("en-US",{minimumFractionDigits:2})}</td>
+          <td>${pnlHtml(p.pnl)}</td>
+          <td>${pctHtml(p.pnlPct)}</td>
+        </tr>`;
+      });
+      html += `</tbody><tfoot><tr>
+        <td colspan="5">Total Unrealized</td>
+        <td>${pnlHtml(totalPnl)}</td><td></td>
+      </tr></tfoot></table>`;
+      document.getElementById("positions-table").innerHTML = html;
+    }
+
+    /* ===== TRADES TABLE ===== */
+    function renderTrades() {
+      let html = `<table>
+        <thead><tr>
+          <th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price</th><th>Status</th>
+        </tr></thead><tbody>`;
+      TRADES.forEach(t => {
+        const sideClass = t.side === "BUY" ? "side-buy" : "side-sell";
+        const statusClass = t.status === "FILLED" ? "status-filled" :
+                            t.status === "PENDING" ? "status-pending" : "status-cancelled";
+        html += `<tr>
+          <td class="name-cell">${t.time}</td>
+          <td class="symbol-cell">${t.symbol}</td>
+          <td class="${sideClass}">${t.side}</td>
+          <td>${t.qty}</td>
+          <td>${t.price.toLocaleString("en-US",{minimumFractionDigits:2})}</td>
+          <td><span class="status-badge ${statusClass}">${t.status}</span></td>
+        </tr>`;
+      });
+      html += `</tbody></table>`;
+      document.getElementById("trades-table").innerHTML = html;
+    }
+
+    renderPositions();
+    renderTrades();
+
+    /* ===== TAB SWITCHING ===== */
+    function switchTab(tab) {
+      document.querySelectorAll(".tab-btn").forEach(b => {
+        b.classList.toggle("active", b.dataset.tab === tab);
+      });
+      document.getElementById("positions-table").classList.toggle("hidden", tab !== "positions");
+      document.getElementById("trades-table").classList.toggle("hidden", tab !== "trades");
+    }
+  </script>
+</body>
+</html>
