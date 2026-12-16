@@ -242,7 +242,7 @@ float sd  = (vU1 - vwapV) / band1
 float vU2 = vwapV + sd * band2
 float vL2 = vwapV - sd * band2
 
-plot(showVwap ? vwapV : na, "VWAP", color = cVwap, width = 2)
+plot(showVwap ? vwapV : na, "VWAP", color = cVwap, linewidth = 2)
 pU1 = plot(showVwap ? vU1 : na, "VWAP +1", color = color.new(cVwap, 60))
 pL1 = plot(showVwap ? vL1 : na, "VWAP -1", color = color.new(cVwap, 60))
 pU2 = plot(showVwap ? vU2 : na, "VWAP +2", color = color.new(cVwap, 75))
