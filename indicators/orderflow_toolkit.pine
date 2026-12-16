@@ -1,0 +1,343 @@
+//@version=6
+// Orderflow Toolkit: estimated delta, CVD, session volume profile (POC/VAH/VAL),
+// VWAP bands, absorption, CVD divergence and level-reaction BUY/SELL signals.
+// Delta is estimated from lower-timeframe bars because Pine has no tick/footprint data.
+indicator("Orderflow Toolkit — Delta • Volume Profile • Absorption", shorttitle = "OF Toolkit", overlay = true, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+// ─────────────────────────── Inputs ───────────────────────────
+gD = "Delta"
+string ltfIn     = input.string("Auto", "Intrabar timeframe", options = ["Auto", "1", "3", "5", "15", "60"], group = gD, tooltip = "Lower timeframe used to estimate buy/sell volume. Auto picks one from the chart timeframe. Falls back to a candle-shape estimate when no intrabars are available.")
+int   avgLen     = input.int(20, "Average length", minval = 5, group = gD)
+float deltaMult  = input.float(2.0, "Strong delta: × average |delta|", minval = 1.0, step = 0.1, group = gD)
+float imbPct     = input.float(30, "Strong delta: min % of bar volume", minval = 5, maxval = 100, group = gD) / 100
+float volMult    = input.float(1.8, "Absorption: volume × average", minval = 1.0, step = 0.1, group = gD)
+float absPct     = input.float(15, "Absorption: min opposing delta %", minval = 1, maxval = 100, group = gD) / 100
+bool  colorBars  = input.bool(false, "Color bars by delta", group = gD)
+
+gP = "Volume Profile"
+string anchorIn  = input.string("Session", "Profile period", options = ["Session", "Week", "Month"], group = gP)
+int   rows       = input.int(40, "Rows", minval = 10, maxval = 100, group = gP)
+float vaPct      = input.float(70, "Value area %", minval = 50, maxval = 95, group = gP) / 100
+bool  showDev    = input.bool(true, "Developing POC / VAH / VAL", group = gP)
+bool  showPrev   = input.bool(true, "Prior-period POC / VAH / VAL", group = gP)
+int   keepN      = input.int(3, "Prior periods to keep", minval = 1, maxval = 20, group = gP)
+bool  showHist   = input.bool(true, "Profile histogram (buy / sell split)", group = gP)
+int   histWidth  = input.int(40, "Histogram width (bars)", minval = 10, maxval = 150, group = gP)
+int   histOffset = input.int(5, "Histogram offset (bars)", minval = 0, maxval = 50, group = gP)
+
+gV = "VWAP"
+bool  showVwap   = input.bool(true, "Show VWAP + bands", group = gV)
+float band1      = input.float(1.0, "Band 1 (σ)", minval = 0.1, step = 0.1, group = gV)
+float band2      = input.float(2.0, "Band 2 (σ)", minval = 0.1, step = 0.1, group = gV)
+
+gS = "Signals"
+bool  showSig    = input.bool(true, "Show BUY / SELL", group = gS)
+bool  needLevel  = input.bool(true, "Require reaction at a key level", group = gS, tooltip = "Key levels: prior POC/VAH/VAL, VWAP and its bands.")
+float tolMult    = input.float(0.25, "Level tolerance × ATR", minval = 0.0, step = 0.05, group = gS)
+int   cooldown   = input.int(5, "Min bars between signals", minval = 0, group = gS)
+bool  onClose    = input.bool(true, "Signal on bar close only", group = gS)
+bool  showAbs    = input.bool(true, "Mark absorption", group = gS)
+bool  showDiv    = input.bool(true, "Mark CVD divergence", group = gS)
+int   pivLen     = input.int(5, "Divergence pivot length", minval = 2, maxval = 20, group = gS)
+bool  showRisk   = input.bool(true, "Draw stop / target", group = gS)
+float slAtr      = input.float(0.5, "Stop buffer × ATR beyond signal bar", minval = 0.0, step = 0.1, group = gS)
+float rr         = input.float(2.0, "Target (R multiple)", minval = 0.5, step = 0.5, group = gS)
+bool  showTable  = input.bool(true, "Show stats table", group = gS)
+
+color cBuy  = #26a69a
+color cSell = #ef5350
+color cPoc  = #ffb300
+color cVA   = #7e57c2
+color cVwap = #2962ff
+
+// ─────────────────────────── Delta estimate ───────────────────────────
+int    chartSec = timeframe.in_seconds()
+string autoLtf  = chartSec <= 60 ? timeframe.period : chartSec <= 3600 ? "1" : chartSec <= 14400 ? "5" : chartSec <= 86400 ? "15" : "60"
+string manLtf   = ltfIn == "Auto" ? "1" : ltfIn
+string ltf      = ltfIn == "Auto" ? autoLtf : timeframe.in_seconds(manLtf) >= chartSec ? timeframe.period : manLtf
+
+[ltfO, ltfC, ltfV] = request.security_lower_tf(syminfo.tickerid, ltf, [open, close, volume])
+
+float buyVol  = 0.0
+float sellVol = 0.0
+int   nIntra  = array.size(ltfC)
+if nIntra > 1
+    // Tick-rule style classification of each intrabar
+    float prevC = na
+    for i = 0 to nIntra - 1
+        float o = array.get(ltfO, i)
+        float c = array.get(ltfC, i)
+        float v = nz(array.get(ltfV, i))
+        bool  up = c > o or (c == o and not na(prevC) and c > prevC)
+        bool  dn = c < o or (c == o and not na(prevC) and c < prevC)
+        if up
+            buyVol += v
+        else if dn
+            sellVol += v
+        else
+            buyVol  += v / 2
+            sellVol += v / 2
+        prevC := c
+else
+    // Fallback: close location within the bar's range
+    float rng = high - low
+    float bp  = rng > 0 ? (close - low) / rng : 0.5
+    buyVol  := nz(volume) * bp
+    sellVol := nz(volume) * (1 - bp)
+
+float delta    = buyVol - sellVol
+float totVol   = buyVol + sellVol
+float deltaPct = totVol > 0 ? delta / totVol : 0.0
+
+// ─────────────────────────── Period / CVD ───────────────────────────
+string anchorTf  = anchorIn == "Session" ? "D" : anchorIn == "Week" ? "W" : "M"
+bool   newPeriod = timeframe.change(anchorTf)
+
+var float cvd = 0.0
+if newPeriod
+    cvd := 0.0
+cvd += delta
+float cumDelta = ta.cum(delta)
+
+// ─────────────────────────── Volume profile ───────────────────────────
+// Distributes each bar's volume/delta evenly over the price rows it spans.
+calcProfile(array<float> hiA, array<float> loA, array<float> volA, array<float> delA, int nRows, float vaFrac) =>
+    int   n    = array.size(hiA)
+    float pHi  = array.max(hiA)
+    float pLo  = array.min(loA)
+    float rowH = math.max((pHi - pLo) / nRows, syminfo.mintick)
+    array<float> tot = array.new<float>(nRows, 0.0)
+    array<float> dlt = array.new<float>(nRows, 0.0)
+    for i = 0 to n - 1
+        float h  = array.get(hiA, i)
+        float l  = array.get(loA, i)
+        float v  = array.get(volA, i)
+        float d  = array.get(delA, i)
+        int   b0 = math.max(0, math.min(nRows - 1, math.floor((l - pLo) / rowH)))
+        int   b1 = math.max(0, math.min(nRows - 1, math.floor((h - pLo) / rowH)))
+        int   cnt = b1 - b0 + 1
+        for b = b0 to b1
+            array.set(tot, b, array.get(tot, b) + v / cnt)
+            array.set(dlt, b, array.get(dlt, b) + d / cnt)
+    int   pocIdx = array.indexof(tot, array.max(tot))
+    float total  = array.sum(tot)
+    float acc    = array.get(tot, pocIdx)
+    int   hiIdx  = pocIdx
+    int   loIdx  = pocIdx
+    while acc < total * vaFrac and (hiIdx < nRows - 1 or loIdx > 0)
+        float vUp = hiIdx < nRows - 1 ? array.get(tot, hiIdx + 1) : -1.0
+        float vDn = loIdx > 0 ? array.get(tot, loIdx - 1) : -1.0
+        if vUp >= vDn
+            hiIdx += 1
+            acc   += vUp
+        else
+            loIdx -= 1
+            acc   += vDn
+    float poc = pLo + (pocIdx + 0.5) * rowH
+    float vah = pLo + (hiIdx + 1) * rowH
+    float vaL = pLo + loIdx * rowH
+    [poc, vah, vaL, tot, dlt, pLo, rowH, pocIdx, hiIdx, loIdx]
+
+var array<float> aHi  = array.new<float>()
+var array<float> aLo  = array.new<float>()
+var array<float> aVol = array.new<float>()
+var array<float> aDel = array.new<float>()
+var int   pStart  = 0
+var float prevPOC = na
+var float prevVAH = na
+var float prevVAL = na
+var array<line> prevLines = array.new<line>()
+
+if newPeriod
+    if array.size(aHi) > 0
+        [poc, vah, vaL, t1, t2, t3, t4, t5, t6, t7] = calcProfile(aHi, aLo, aVol, aDel, rows, vaPct)
+        prevPOC := poc
+        prevVAH := vah
+        prevVAL := vaL
+        if showPrev
+            int n = array.size(prevLines)
+            if n >= 3
+                for i = n - 3 to n - 1
+                    line ln = array.get(prevLines, i)
+                    line.set_extend(ln, extend.none)
+                    line.set_x2(ln, bar_index)
+            array.push(prevLines, line.new(bar_index, poc, bar_index + 1, poc, color = cPoc, width = 2, extend = extend.right))
+            array.push(prevLines, line.new(bar_index, vah, bar_index + 1, vah, color = cVA, style = line.style_dotted, width = 2, extend = extend.right))
+            array.push(prevLines, line.new(bar_index, vaL, bar_index + 1, vaL, color = cVA, style = line.style_dotted, width = 2, extend = extend.right))
+            while array.size(prevLines) > keepN * 3
+                line.delete(array.shift(prevLines))
+    array.clear(aHi)
+    array.clear(aLo)
+    array.clear(aVol)
+    array.clear(aDel)
+    pStart := bar_index
+
+array.push(aHi, high)
+array.push(aLo, low)
+array.push(aVol, totVol)
+array.push(aDel, delta)
+if array.size(aHi) > 5000
+    array.shift(aHi)
+    array.shift(aLo)
+    array.shift(aVol)
+    array.shift(aDel)
+
+// Developing profile + histogram (computed on the last bar only)
+var line  dPocL = na
+var line  dVahL = na
+var line  dValL = na
+var label lPrevPoc = na
+var label lPrevVah = na
+var label lPrevVal = na
+var array<box> boxes = array.new<box>()
+var float dPOC = na
+var float dVAH = na
+var float dVAL = na
+
+if barstate.islast and array.size(aHi) > 0
+    [poc, vah, vaL, tot, dlt, pLo, rowH, pocIdx, hiIdx, loIdx] = calcProfile(aHi, aLo, aVol, aDel, rows, vaPct)
+    dPOC := poc
+    dVAH := vah
+    dVAL := vaL
+    line.delete(dPocL)
+    line.delete(dVahL)
+    line.delete(dValL)
+    if showDev
+        dPocL := line.new(pStart, poc, bar_index, poc, color = cPoc, style = line.style_dashed, width = 2)
+        dVahL := line.new(pStart, vah, bar_index, vah, color = cVA, style = line.style_dashed)
+        dValL := line.new(pStart, vaL, bar_index, vaL, color = cVA, style = line.style_dashed)
+    for b in boxes
+        box.delete(b)
+    array.clear(boxes)
+    float maxV = array.max(tot)
+    if showHist and maxV > 0
+        int x0 = bar_index + histOffset
+        for r = 0 to rows - 1
+            float v = array.get(tot, r)
+            if v > 0
+                int   w   = math.max(1, math.round(histWidth * v / maxV))
+                float bv  = math.max(0.0, math.min(v, (v + array.get(dlt, r)) / 2))
+                int   wb  = math.round(w * bv / v)
+                float top = pLo + (r + 1) * rowH
+                float bot = pLo + r * rowH
+                int   tr  = r >= loIdx and r <= hiIdx ? 35 : 75
+                if wb > 0
+                    array.push(boxes, box.new(x0, top, x0 + wb, bot, border_color = color.new(cBuy, 100), bgcolor = color.new(cBuy, tr)))
+                if w - wb > 0
+                    array.push(boxes, box.new(x0 + wb, top, x0 + w, bot, border_color = color.new(cSell, 100), bgcolor = color.new(cSell, tr)))
+                if r == pocIdx
+                    array.push(boxes, box.new(x0, top, x0 + w, bot, border_color = cPoc, bgcolor = color.new(cPoc, 100)))
+    // Labels for prior-period levels
+    label.delete(lPrevPoc)
+    label.delete(lPrevVah)
+    label.delete(lPrevVal)
+    if showPrev and not na(prevPOC)
+        lPrevPoc := label.new(bar_index + 2, prevPOC, "pPOC", style = label.style_none, textcolor = cPoc, size = size.small)
+        lPrevVah := label.new(bar_index + 2, prevVAH, "pVAH", style = label.style_none, textcolor = cVA, size = size.small)
+        lPrevVal := label.new(bar_index + 2, prevVAL, "pVAL", style = label.style_none, textcolor = cVA, size = size.small)
+
+// ─────────────────────────── VWAP ───────────────────────────
+[vwapV, vU1, vL1] = ta.vwap(hlc3, newPeriod, band1)
+float sd  = (vU1 - vwapV) / band1
+float vU2 = vwapV + sd * band2
+float vL2 = vwapV - sd * band2
+
+plot(showVwap ? vwapV : na, "VWAP", color = cVwap, width = 2)
+pU1 = plot(showVwap ? vU1 : na, "VWAP +1", color = color.new(cVwap, 60))
+pL1 = plot(showVwap ? vL1 : na, "VWAP -1", color = color.new(cVwap, 60))
+pU2 = plot(showVwap ? vU2 : na, "VWAP +2", color = color.new(cVwap, 75))
+pL2 = plot(showVwap ? vL2 : na, "VWAP -2", color = color.new(cVwap, 75))
+fill(pU1, pU2, color = color.new(cSell, 93), title = "Upper band fill")
+fill(pL1, pL2, color = color.new(cBuy, 93), title = "Lower band fill")
+
+// ─────────────────────────── Orderflow events ───────────────────────────
+float avgVol   = ta.sma(totVol, avgLen)
+float avgAbsD  = ta.sma(math.abs(delta), avgLen)
+float rangePos = high > low ? (close - low) / (high - low) : 0.5
+
+bool strongBuy  = delta > avgAbsD * deltaMult and deltaPct >= imbPct
+bool strongSell = delta < -avgAbsD * deltaMult and deltaPct <= -imbPct
+// Absorption: heavy aggressive selling (buying) but price closes in the upper (lower) half
+bool bullAbsorb = totVol > avgVol * volMult and deltaPct <= -absPct and rangePos >= 0.5
+bool bearAbsorb = totVol > avgVol * volMult and deltaPct >= absPct and rangePos <= 0.5
+
+// CVD divergence (confirmed pivLen bars after the pivot)
+float ph = ta.pivothigh(high, pivLen, pivLen)
+float pl = ta.pivotlow(low, pivLen, pivLen)
+var float lastPhPrice = na
+var float lastPhCvd   = na
+var float lastPlPrice = na
+var float lastPlCvd   = na
+bool bearDiv = false
+bool bullDiv = false
+if not na(ph)
+    float cv = cumDelta[pivLen]
+    bearDiv := not na(lastPhPrice) and ph > lastPhPrice and cv < lastPhCvd
+    lastPhPrice := ph
+    lastPhCvd   := cv
+if not na(pl)
+    float cv = cumDelta[pivLen]
+    bullDiv := not na(lastPlPrice) and pl < lastPlPrice and cv > lastPlCvd
+    lastPlPrice := pl
+    lastPlCvd   := cv
+
+// ─────────────────────────── Key-level reactions ───────────────────────────
+float atr = ta.atr(14)
+float tol = atr * tolMult
+
+reclaim(float lvl) => not na(lvl) and low <= lvl + tol and close > lvl
+reject(float lvl)  => not na(lvl) and high >= lvl - tol and close < lvl
+
+bool atSupport = reclaim(prevVAL) or reclaim(prevPOC) or reclaim(prevVAH) or reclaim(vwapV) or reclaim(vL1) or reclaim(vL2)
+bool atResist  = reject(prevVAH) or reject(prevPOC) or reject(prevVAL) or reject(vwapV) or reject(vU1) or reject(vU2)
+
+// ─────────────────────────── Signals ───────────────────────────
+var int lastSigBar = na
+bool barOk = not onClose or barstate.isconfirmed
+bool cdOk  = na(lastSigBar) or bar_index - lastSigBar > cooldown
+
+bool longSig  = barOk and cdOk and (bullAbsorb or strongBuy) and close > open and (not needLevel or atSupport)
+bool shortSig = barOk and cdOk and (bearAbsorb or strongSell) and close < open and (not needLevel or atResist) and not longSig
+if longSig or shortSig
+    lastSigBar := bar_index
+
+if showSig and showRisk and (longSig or shortSig)
+    float sl = longSig ? low - atr * slAtr : high + atr * slAtr
+    float tp = close + rr * (close - sl)
+    line.new(bar_index, sl, bar_index + 10, sl, color = cSell, style = line.style_dashed)
+    line.new(bar_index, tp, bar_index + 10, tp, color = cBuy, style = line.style_dashed)
+    label.new(bar_index + 10, sl, "SL " + str.tostring(sl, format.mintick), style = label.style_none, textcolor = cSell, size = size.tiny)
+    label.new(bar_index + 10, tp, "TP " + str.tostring(tp, format.mintick), style = label.style_none, textcolor = cBuy, size = size.tiny)
+
+plotshape(showSig and longSig, "BUY", shape.labelup, location.belowbar, cBuy, text = "BUY", textcolor = color.white, size = size.small)
+plotshape(showSig and shortSig, "SELL", shape.labeldown, location.abovebar, cSell, text = "SELL", textcolor = color.white, size = size.small)
+plotshape(showAbs and bullAbsorb, "Bullish absorption", shape.diamond, location.belowbar, color.new(cBuy, 20), size = size.tiny)
+plotshape(showAbs and bearAbsorb, "Bearish absorption", shape.diamond, location.abovebar, color.new(cSell, 20), size = size.tiny)
+plotshape(showDiv and bullDiv, "Bullish CVD divergence", shape.labelup, location.belowbar, color.new(cBuy, 40), text = "DIV", textcolor = color.white, size = size.tiny, offset = -pivLen)
+plotshape(showDiv and bearDiv, "Bearish CVD divergence", shape.labeldown, location.abovebar, color.new(cSell, 40), text = "DIV", textcolor = color.white, size = size.tiny, offset = -pivLen)
+
+barcolor(colorBars ? color.from_gradient(deltaPct, -0.6, 0.6, cSell, cBuy) : na)
+
+// ─────────────────────────── Stats table ───────────────────────────
+var table tbl = table.new(position.top_right, 2, 8, bgcolor = color.new(#131722, 15), border_width = 1)
+cellRow(int r, string k, string v, color c) =>
+    table.cell(tbl, 0, r, k, text_color = color.gray, text_size = size.small, text_halign = text.align_left)
+    table.cell(tbl, 1, r, v, text_color = c, text_size = size.small, text_halign = text.align_right)
+
+if showTable and barstate.islast
+    cellRow(0, "Bar delta", str.tostring(delta, format.volume), delta >= 0 ? cBuy : cSell)
+    cellRow(1, "Delta %", str.tostring(deltaPct * 100, "0.0") + "%", deltaPct >= 0 ? cBuy : cSell)
+    cellRow(2, anchorIn + " CVD", str.tostring(cvd, format.volume), cvd >= 0 ? cBuy : cSell)
+    cellRow(3, "POC", str.tostring(dPOC, format.mintick), cPoc)
+    cellRow(4, "VAH", str.tostring(dVAH, format.mintick), cVA)
+    cellRow(5, "VAL", str.tostring(dVAL, format.mintick), cVA)
+    cellRow(6, "VWAP", str.tostring(vwapV, format.mintick), cVwap)
+    cellRow(7, "Intrabars", nIntra > 1 ? ltf + " × " + str.tostring(nIntra) : "estimated", color.gray)
+
+// ─────────────────────────── Alerts ───────────────────────────
+alertcondition(longSig, "OF BUY", "Orderflow BUY on {{ticker}} at {{close}}")
+alertcondition(shortSig, "OF SELL", "Orderflow SELL on {{ticker}} at {{close}}")
+alertcondition(bullAbsorb, "Bullish absorption", "Bullish absorption on {{ticker}} at {{close}}")
+alertcondition(bearAbsorb, "Bearish absorption", "Bearish absorption on {{ticker}} at {{close}}")
+alertcondition(bullDiv, "Bullish CVD divergence", "Bullish CVD divergence on {{ticker}}")
+alertcondition(bearDiv, "Bearish CVD divergence", "Bearish CVD divergence on {{ticker}}")
