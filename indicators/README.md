@@ -15,7 +15,7 @@
 
 Alerts: OF BUY/SELL, absorption, CVD divergence.
 
-**Limitation:** Pine has no tick or footprint data. Delta is estimated from intrabar candles, not from bid/ask prints, so values differ from ATAS, Sierra Chart or Bookmap.
+**Limitation:** this script estimates delta from intrabar candles, not from bid/ask prints, so values differ from ATAS, Sierra Chart or Bookmap. (The DeepCharts-style script below uses real footprint data.)
 
 ---
 
