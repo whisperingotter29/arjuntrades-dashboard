@@ -16,3 +16,24 @@
 Alerts: OF BUY/SELL, absorption, CVD divergence.
 
 **Limitation:** Pine has no tick or footprint data. Delta is estimated from intrabar candles, not from bid/ask prints, so values differ from ATAS, Sierra Chart or Bookmap.
+
+---
+
+# DeepCharts-style Orderflow (`deepcharts_orderflow.pine` + `deepcharts_volume.pine`)
+
+This recreates the layout from Elder Santis's reel "Best orderflow settings using deepcharts". The defaults are the settings shown in the video.
+
+| DeepCharts indicator | Reel setting | Pine version |
+|---|---|---|
+| Deep Print | Type Delta, Mode Profile, Bar Relative, back opacity 70, tick grouping 1 | Bid × ask numbers per price row. Each row is shaded green or purple by its delta relative to the bar's largest row delta. The bar's POC is outlined. |
+| Imbalance Tracker | Diagonal, 300 %, min delta 0, include zero off, 3 consecutive | Ask or bid numbers are highlighted where they meet the imbalance rule. Three or more stacked imbalances draw a zone that extends right until price trades back through it. |
+| Big Trades | Aggregate trades, manual filter min 150 / max 0, circle, SD 2.5, opacity 10–40, cyan ask / magenta bid | Circles are sized by standard deviation, cyan for ask and magenta for bid. |
+| On Candle Stats | Total volume + delta | Total volume and delta are shown under each bar (green positive, red negative). |
+| Volume (Chart Area 2) | — | `deepcharts_volume.pine`, a separate pane. |
+| Depth of Market | Font 10, show sum 12 | **Not possible**: Pine has no order-book data. |
+
+**Requirements:** a TradingView plan that has footprint data (`request.footprint`) and seconds timeframes, which are Premium-tier features at the time of writing.
+
+**Known approximations:**
+- Big Trades treat each 1-second bar as one aggregated trade. Pine has no tick-by-tick trade data.
+- The footprint draws only on the last *Bars to draw* bars, because TradingView allows at most 500 boxes.

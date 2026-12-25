@@ -1,0 +1,6 @@
+//@version=6
+// Volume pane from the DeepCharts layout (Chart Area 2): green / purple columns.
+indicator("DeepCharts-style Volume", shorttitle = "DC Volume", format = format.volume)
+color upCol = input.color(#39ff14, "Up")
+color dnCol = input.color(#8a2be2, "Down")
+plot(volume, "Volume", color = close >= open ? upCol : dnCol, style = plot.style_columns)
