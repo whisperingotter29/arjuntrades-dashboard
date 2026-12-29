@@ -1,0 +1,358 @@
+//@version=6
+indicator("Gamma Flow ML - Technicals", "GammaFlow Tech", overlay = false, max_labels_count = 50, max_bars_back = 500)
+// ===== ENGINE START (identical in both scripts; tests/test_gamma.py enforces it) =====
+gL = "Gamma levels (options data)"
+gM = "Machine learning"
+gS = "Signals"
+i_levels = input.text_area("", "Paste output of tools/gamma_levels.py", group = gL, tooltip = "Pine cannot read options open interest or greeks, so real gamma levels must be pasted in. Snapshots for several tickers and dates can be pasted together. Left empty, the script estimates levels from volume-at-price.")
+i_stale = input.int(4, "Ignore a snapshot after (days)", minval = 1, group = gL)
+i_h = input.int(12, "Prediction horizon (bars)", minval = 2, maxval = 100, group = gM)
+i_warm = input.int(500, "Warm-up (training samples before any signal)", minval = 100, group = gM)
+i_lr = input.float(0.02, "Learning rate", minval = 0.001, maxval = 0.5, step = 0.005, group = gM)
+i_l2 = input.float(0.0005, "L2 regularisation", minval = 0, maxval = 0.1, step = 0.0005, group = gM)
+i_half = input.int(400, "Volume-at-price half-life (bars)", minval = 20, group = gM)
+i_sens = input.float(15, "Signal on the strongest X% of readings", minval = 1, maxval = 50, group = gS)
+i_gap = input.int(5, "Minimum bars between signals", minval = 1, group = gS)
+i_gate = input.bool(true, "Block buys into the call wall / sells into the put wall", group = gS, tooltip = "Only acts on pasted (live) levels, and only while price is above the gamma flip, where dealer hedging tends to pin price between the walls.")
+i_pad = input.float(0.15, "Wall proximity (x average daily range)", minval = 0, step = 0.05, group = gS)
+
+squash(float x) => nz(x / math.sqrt(1 + x * x))
+sigmoid(float x) => 1 / (1 + math.exp(-math.max(-30, math.min(30, x))))
+
+// Tickers whose option levels can be translated onto one another by price ratio.
+family(string s) =>
+    switch s
+        "SPX" => "SP500"
+        "SPXW" => "SP500"
+        "XSP" => "SP500"
+        "SPY" => "SP500"
+        "ES" => "SP500"
+        "MES" => "SP500"
+        "NDX" => "NDX100"
+        "QQQ" => "NDX100"
+        "NQ" => "NDX100"
+        "MNQ" => "NDX100"
+        "RUT" => "R2000"
+        "IWM" => "R2000"
+        "RTY" => "R2000"
+        "M2K" => "R2000"
+        "GLD" => "GOLD"
+        "GC" => "GOLD"
+        "MGC" => "GOLD"
+        "USO" => "CRUDE"
+        "CL" => "CRUDE"
+        "MCL" => "CRUDE"
+        => s
+
+// Largest "round" strike spacing at or below x (1, 2.5, 5 x 10^n).
+niceStep(float x) =>
+    float b = math.pow(10, math.floor(math.log10(x)))
+    float m = x / b
+    m >= 5 ? 5 * b : m >= 2.5 ? 2.5 * b : b
+
+// ---------- Technicals ----------
+float vol = nz(volume) > 0 ? volume : 1.0
+float atr = math.max(nz(ta.atr(14), high - low), syminfo.mintick)
+float atrLong = ta.sma(atr, 100)
+float emaFast = ta.ema(close, 20)
+float emaSlow = ta.ema(close, 50)
+float rsi = ta.rsi(close, 14)
+[macdLine, macdSig, macdHist] = ta.macd(close, 12, 26, 9)
+// Order-flow estimate: volume signed by where the bar closed in its range, -1..1
+float clv = high > low ? (2 * close - high - low) / (high - low) : 0.0
+float flowFast = ta.sma(clv * vol, 5) / ta.sma(vol, 5)
+float flowSlow = ta.sma(clv * vol, 20) / ta.sma(vol, 20)
+
+// Average daily range, built from chart bars
+var float dHi = na
+var float dLo = na
+var float dayRange = na
+if timeframe.change("1D") or na(dHi)
+    if not na(dHi)
+        dayRange := na(dayRange) ? dHi - dLo : dayRange + (dHi - dLo - dayRange) / 10
+    dHi := high
+    dLo := low
+else
+    dHi := math.max(dHi, high)
+    dLo := math.min(dLo, low)
+float dRange = math.max(nz(dayRange, dHi - dLo), atr)
+
+// ---------- Estimated levels: decayed volume at strike x gamma-shaped distance weight ----------
+var map<int, float> prof = map.new<int, float>()
+var float step = na
+var float grow = 1.0
+if na(step) or step / close < 0.002 or step / close > 0.008
+    float newStep = niceStep(close * 0.006)
+    map<int, float> moved = map.new<int, float>()
+    for k in prof.keys()
+        int nk = math.round(k * step / newStep)
+        moved.put(nk, nz(moved.get(nk)) + nz(prof.get(k)))
+    prof := moved
+    step := newStep
+grow *= math.pow(2, 1.0 / i_half)
+if grow > 1e30
+    for k in prof.keys()
+        prof.put(k, nz(prof.get(k)) / grow)
+    grow := 1.0
+int kBar = math.round(hlc3 / step)
+prof.put(kBar, nz(prof.get(kBar)) + vol * grow)
+
+float estCall = na
+float estPut = na
+float estFlip = na
+float width = 2 * dRange
+int kSpan = math.min(60, math.ceil(2.5 * width / step))
+int kNow = math.floor(close / step)
+float bestUp = 0.0
+float bestDn = 0.0
+float sumW = 0.0
+float sumWK = 0.0
+for j = -kSpan to kSpan + 1
+    int k = kNow + j
+    float v = nz(prof.get(k))
+    if v > 0
+        float strike = k * step
+        float w = v * math.exp(-0.5 * math.pow((strike - close) / width, 2))
+        sumW += w
+        sumWK += w * strike
+        if v >= nz(prof.get(k - 1)) and v >= nz(prof.get(k + 1))
+            if strike > close and w > bestUp
+                bestUp := w
+                estCall := strike
+            if strike < close and w > bestDn
+                bestDn := w
+                estPut := strike
+if sumW > 0
+    estFlip := sumWK / sumW
+
+// ---------- Live levels: root,unix_seconds,spot,flip,call_wall,put_wall,magnet,net_gex_bn,flow,quote_seconds ; ... ----------
+type Snap
+    string root
+    int t
+    float spot
+    float flip
+    float callWall
+    float putWall
+    float magnet
+    float gex
+    float flow
+    int quoteT
+    float ratio = na
+
+var array<Snap> snaps = array.new<Snap>()
+var int badSnaps = 0
+var int otherSnaps = 0
+if barstate.isfirst
+    string flat = str.replace_all(str.replace_all(i_levels, "\n", ""), " ", "")
+    for part in str.split(flat, ";")
+        if str.length(part) > 0
+            array<string> f = str.split(part, ",")
+            float ts = f.size() == 10 ? str.tonumber(f.get(1)) : na
+            float sp = f.size() == 10 ? str.tonumber(f.get(2)) : na
+            float qt = f.size() == 10 ? str.tonumber(f.get(9)) : na
+            if na(ts) or na(qt) or na(sp) or nz(sp) <= 0
+                badSnaps += 1
+            else if family(f.get(0)) != family(syminfo.root) and f.get(0) != syminfo.ticker
+                otherSnaps += 1
+            else
+                Snap s = Snap.new(f.get(0), int(ts) * 1000, sp, str.tonumber(f.get(3)), str.tonumber(f.get(4)), str.tonumber(f.get(5)), str.tonumber(f.get(6)), str.tonumber(f.get(7)), str.tonumber(f.get(8)), int(qt) * 1000)
+                int at = snaps.size()
+                while at > 0 and snaps.get(math.max(at - 1, 0)).t > s.t
+                    at -= 1
+                snaps.insert(at, s)
+
+// A snapshot takes effect on the first bar that closes at or after it was taken, never earlier.
+// Its price ratio (e.g. ES against SPX) comes from the bar where its spot price was quoted.
+var int pricedIdx = -1
+var int snapIdx = -1
+int barEnd = nz(time_close, time)
+while pricedIdx + 1 < snaps.size() and (snaps.get(math.min(pricedIdx + 1, snaps.size() - 1)).quoteT <= barEnd or barstate.islast)
+    pricedIdx += 1
+    Snap s = snaps.get(pricedIdx)
+    s.ratio := s.root == syminfo.ticker or s.root == syminfo.root ? 1.0 : close / s.spot
+while snapIdx + 1 < snaps.size() and (snaps.get(math.min(snapIdx + 1, snaps.size() - 1)).t <= barEnd or barstate.islast)
+    snapIdx += 1
+bool live = false
+float liveFlip = na
+float liveCall = na
+float livePut = na
+float liveMagnet = na
+float liveGex = na
+float liveFlow = na
+if snapIdx >= 0
+    Snap s = snaps.get(snapIdx)
+    float ratio = nz(s.ratio, 1.0)
+    if time - s.t < i_stale * 86400000
+        live := true
+        liveFlip := s.flip * ratio
+        liveCall := s.callWall * ratio
+        livePut := s.putWall * ratio
+        liveMagnet := s.magnet * ratio
+        liveGex := s.gex
+        liveFlow := s.flow
+// Above the flip = positive gamma. With no flip in range, net GEX decides.
+bool livePos = live and (na(liveFlip) ? nz(liveGex) > 0 : close > liveFlip)
+
+// ---------- Features (all bounded to -1..1, all known at bar close) ----------
+wallPos(float c, float p) => c > p ? squash((2 * close - c - p) / (c - p)) : 0.0
+float stretch = (close - emaFast) / atr
+float f1 = squash((emaFast - emaSlow) / atr)
+float f2 = squash(stretch)
+float f3 = squash((rsi - 50) / 15)
+float f4 = squash(4 * macdHist / atr)
+float f5 = squash(2 * flowFast)
+float f6 = squash(4 * flowSlow)
+float f7 = wallPos(estCall, estPut)
+float f8 = squash((close - estFlip) / dRange)
+float f9 = f8 * f2
+float f10 = squash(2 * math.log(atr / atrLong)) * f1
+// Live-options features stay 0 without a snapshot, so their weights only move on days with real data.
+float f11 = live ? wallPos(liveCall, livePut) : 0.0
+float f12 = live ? (livePos ? 1 : -1) * f2 : 0.0
+float f13 = live ? nz(liveFlow) : 0.0
+
+// ---------- Online logistic regression, walk-forward ----------
+var array<float> wt = array.new<float>(14, 0.0)
+var int trained = 0
+array<float> xNow = array.from(1.0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13)
+array<float> xOld = array.from(1.0, nz(f1[i_h]), nz(f2[i_h]), nz(f3[i_h]), nz(f4[i_h]), nz(f5[i_h]), nz(f6[i_h]), nz(f7[i_h]), nz(f8[i_h]), nz(f9[i_h]), nz(f10[i_h]), nz(f11[i_h]), nz(f12[i_h]), nz(f13[i_h]))
+dot(array<float> a, array<float> b) =>
+    float s = 0.0
+    for i = 0 to a.size() - 1
+        s += a.get(i) * b.get(i)
+    s
+// Label for the bar i_h ago is only known now: did price finish higher?
+float move = (close - close[i_h]) / atr[i_h]
+if barstate.isconfirmed and bar_index > 100 + i_h and not na(move) and move != 0
+    float target = move > 0 ? 1.0 : 0.0
+    float err = target - sigmoid(dot(wt, xOld))
+    float importance = math.min(1.0, math.abs(move) / math.sqrt(i_h))
+    for i = 0 to 13
+        float wi = wt.get(i)
+        wt.set(i, wi + i_lr * (importance * err * xOld.get(i) - (i == 0 ? 0.0 : i_l2 * wi)))
+    trained += 1
+float pUp = sigmoid(dot(wt, xNow))
+float pRank = ta.percentrank(pUp, 200)
+bool ready = trained >= i_warm
+
+// ---------- Signals: bar close only, alternating BUY / SELL ----------
+bool pinned = i_gate and livePos
+bool buyBlocked = pinned and close <= liveCall and liveCall - close < i_pad * dRange
+bool sellBlocked = pinned and close >= livePut and close - livePut < i_pad * dRange
+var int lastDir = 0
+var int lastBar = -100000
+int sig = 0
+if barstate.isconfirmed and ready and bar_index - lastBar >= i_gap
+    if pUp > 0.5 and pRank >= 100 - i_sens and lastDir != 1 and not buyBlocked
+        sig := 1
+    else if pUp < 0.5 and pRank <= i_sens and lastDir != -1 and not sellBlocked
+        sig := -1
+if sig != 0
+    lastDir := sig
+    lastBar := bar_index
+bool buySignal = sig == 1
+bool sellSignal = sig == -1
+
+// ---------- Out-of-sample scorecard: every prediction is scored i_h bars after it was made ----------
+var int nAll = 0
+var int nHit = 0
+var int nUp = 0
+var int nSig = 0
+var int nSigHit = 0
+var float sumSig = 0.0
+int sigOld = nz(sig[i_h])
+float pOld = pUp[i_h]
+bool readyOld = trained - i_h >= i_warm
+if barstate.isconfirmed and readyOld and not na(move) and move != 0
+    nAll += 1
+    nUp += move > 0 ? 1 : 0
+    nHit += (pOld > 0.5) == (move > 0) ? 1 : 0
+if barstate.isconfirmed and sigOld != 0 and not na(move)
+    nSig += 1
+    nSigHit += sigOld * move > 0 ? 1 : 0
+    sumSig += sigOld * move
+// ===== ENGINE END =====
+
+// ---------- View ----------
+gV = "Display"
+i_ema = input.bool(true, "EMA 20 / 50", group = gV)
+i_vwap = input.bool(true, "Session VWAP (intraday)", group = gV)
+i_marks = input.bool(true, "Buy / sell markers", group = gV)
+i_table = input.bool(true, "Dashboard", group = gV)
+
+cGreen = #00ffa3
+cRed = #ff3b5c
+cBlue = #3b82f6
+cYellow = #fbbf24
+cDim = #6b7280
+
+float vwapLine = ta.vwap(hlc3)
+float callWall = live ? liveCall : estCall
+float putWall = live ? livePut : estPut
+float flip = live ? liveFlip : estFlip
+int fade = live ? 0 : 55
+
+// On the price chart
+plot(i_ema ? emaFast : na, "EMA 20", color.new(cBlue, 20), force_overlay = true)
+plot(i_ema ? emaSlow : na, "EMA 50", color.new(cBlue, 60), force_overlay = true)
+plot(i_vwap and timeframe.isintraday ? vwapLine : na, "VWAP", color.new(color.white, 50), force_overlay = true)
+plot(callWall, "Call wall", color.new(cGreen, fade), 2, plot.style_steplinebr, force_overlay = true)
+plot(putWall, "Put wall", color.new(cRed, fade), 2, plot.style_steplinebr, force_overlay = true)
+plot(flip, "Gamma flip", color.new(cYellow, fade), 2, plot.style_steplinebr, force_overlay = true)
+plot(live ? liveMagnet : na, "Largest gamma strike", color.new(color.white, 40), 1, plot.style_steplinebr, force_overlay = true)
+plotshape(i_marks and buySignal, "Buy", shape.triangleup, location.belowbar, cGreen, size = size.small, force_overlay = true)
+plotshape(i_marks and sellSignal, "Sell", shape.triangledown, location.abovebar, cRed, size = size.small, force_overlay = true)
+
+// In the pane, everything on -100..100
+plot(flowSlow * 100, "Volume flow", color.new(flowSlow > 0 ? cGreen : cRed, 50), style = plot.style_columns)
+plot((rsi - 50) * 2, "RSI (recentred)", color.new(cBlue, 30))
+plot(ready ? pRank * 2 - 100 : na, "ML conviction rank", pUp > 0.5 ? cGreen : cRed, 2)
+hline(0, "Zero", cDim)
+plot(100 - 2 * i_sens, "Buy zone", color.new(cDim, 30))
+plot(-100 + 2 * i_sens, "Sell zone", color.new(cDim, 30))
+
+levelTag(float y, string txt, color c) =>
+    var label l = na
+    if barstate.islast
+        label.delete(l)
+        l := na(y) ? na : label.new(bar_index + 2, y, txt + " " + str.tostring(y, format.mintick), style = label.style_label_left, color = color.new(c, 75), textcolor = c, size = size.small, force_overlay = true)
+string est = live ? "" : " (est)"
+levelTag(callWall, "Call wall" + est, cGreen)
+levelTag(putWall, "Put wall" + est, cRed)
+levelTag(flip, "Flip" + est, cYellow)
+
+var table t = table.new(position.top_right, 2, 15, bgcolor = color.new(#0a0a0f, 10), border_width = 1, border_color = color.new(color.white, 92), force_overlay = true)
+row(int r, string k, string v, color c) =>
+    table.cell(t, 0, r, k, text_color = cDim, text_halign = text.align_left, text_size = size.small)
+    table.cell(t, 1, r, v, text_color = c, text_halign = text.align_right, text_size = size.small)
+sgn(float x) => x > 0 ? cGreen : x < 0 ? cRed : cDim
+if i_table and barstate.islast
+    array<string> names = array.from("bias", "EMA trend", "stretch", "RSI", "MACD", "fast flow", "slow flow", "est. walls", "est. flip", "flip x stretch", "vol x trend", "live walls", "live regime", "options flow")
+    int top = 1
+    for i = 1 to 13
+        if math.abs(wt.get(i) * xNow.get(i)) > math.abs(wt.get(top) * xNow.get(top))
+            top := i
+    float drive = wt.get(top) * xNow.get(top)
+    float acc = nAll > 0 ? 100.0 * nHit / nAll : na
+    float base = nAll > 0 ? 100.0 * math.max(nUp, nAll - nUp) / nAll : na
+    string src = live ? "LIVE " + snaps.get(snapIdx).root + " " + str.format_time(snaps.get(snapIdx).t, "MMM d HH:mm", syminfo.timezone) : snapIdx >= 0 ? "ESTIMATE (snapshot stale)" : badSnaps > 0 ? "ESTIMATE (paste unreadable)" : otherSnaps > 0 ? "ESTIMATE (other tickers pasted)" : "ESTIMATE (no options data)"
+    bool above = live ? livePos : close > estFlip
+    row(0, "Levels", src, live ? cGreen : cYellow)
+    row(1, "Regime", live ? (above ? "Positive gamma" : "Negative gamma") : (above ? "Above est. flip" : "Below est. flip"), above ? cGreen : cRed)
+    row(2, "Net GEX per 1%", live ? str.tostring(liveGex, "#.##") + " bn" : "n/a", live ? sgn(liveGex) : cDim)
+    row(3, "Options flow", live and not na(liveFlow) ? str.tostring(liveFlow * 100, "#") + "%" : "n/a", live ? sgn(liveFlow) : cDim)
+    row(4, "Call wall", na(callWall) ? "none" : str.tostring(callWall, format.mintick), cGreen)
+    row(5, "Flip", na(flip) ? "none" : str.tostring(flip, format.mintick), cYellow)
+    row(6, "Put wall", na(putWall) ? "none" : str.tostring(putWall, format.mintick), cRed)
+    row(7, "Volume flow", str.tostring(flowSlow * 100, "#") + "%", sgn(flowSlow))
+    row(8, "RSI 14", str.tostring(rsi, "#.0"), sgn(rsi - 50))
+    row(9, "EMA trend", emaFast > emaSlow ? "Up" : "Down", sgn(emaFast - emaSlow))
+    row(10, "ML P(up, " + str.tostring(i_h) + " bars)", ready ? str.tostring(pUp * 100, "#.0") + "%" : "training " + str.tostring(trained) + "/" + str.tostring(i_warm), ready ? sgn(pUp - 0.5) : cDim)
+    row(11, "Top driver", names.get(top), sgn(drive))
+    row(12, "Accuracy vs baseline", nAll > 0 ? str.tostring(acc, "#.0") + "% / " + str.tostring(base, "#.0") + "%" : "n/a", nAll > 0 and acc > base ? cGreen : cYellow)
+    row(13, "Signal hit rate", nSig > 0 ? str.tostring(100.0 * nSigHit / nSig, "#") + "% of " + str.tostring(nSig) : "n/a", nSig > 0 and nSigHit * 2 > nSig ? cGreen : cYellow)
+    row(14, "Avg move per signal", nSig > 0 ? str.tostring(sumSig / nSig, "#.##") + " ATR" : "n/a", nSig > 0 ? sgn(sumSig) : cDim)
+
+alertcondition(buySignal, "Buy", "{{ticker}} BUY at {{close}} ({{interval}})")
+alertcondition(sellSignal, "Sell", "{{ticker}} SELL at {{close}} ({{interval}})")
+alertcondition(ta.cross(close, flip), "Gamma flip crossed", "{{ticker}} crossed the gamma flip at {{close}}")
